@@ -257,7 +257,8 @@ export default function usePlannerController() {
     setComputed(null);
     setBusy('computing route');
     try {
-      // Compute stays on the page's thread (a fraction of a second; the scan is what the Worker takes).
+      // Compute routes on the page's thread (a fraction of a second; the scan is what the Worker takes). Its window
+      // is the one the download quote worked out for these ends, in the scan Worker with the fine index on (routingAreas.js).
       const inputs = await withFreshForecast(() => loadLiveRoutingInputs({
         start: { lat: endpoints[0].lat, lon: endpoints[0].lng, name: 'Start' },
         finish: { lat: endpoints[1].lat, lon: endpoints[1].lng, name: 'Finish' },

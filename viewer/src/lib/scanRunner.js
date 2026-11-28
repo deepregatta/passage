@@ -16,10 +16,15 @@
 //   never cross: the refinement reuses those very objects. They are released by
 //   the next comparison, by the end of that Worker (Stop, a crash, leaving the
 //   planner during a run) and by the refinement itself.
+// - With the fine routing index on, the same Worker searches where a computed
+//   route between two ends is routed (runAreaJob, lent to routingAreas.js), so
+//   that the download quote and Compute never hold up the page; its result stays
+//   there too, for the comparison of those ends.
 import { forecastStore } from './forecastStore.js';
 import { pinnedCatalogue } from './pinnedForecast.js';
 import { runRefineAction, runScanAction } from './scanAction.js';
 import { RefineUnavailableError, rebuildError } from './scanMessages.js';
+import { registerAreaWorker } from './routingAreas.js';
 
 export const SCAN_FAILED = 'The comparison could not finish. Try again.';
 const READY_TIMEOUT_MS = 15_000;
@@ -33,6 +38,15 @@ export class ScanCancelledError extends Error {
 }
 
 const defaultWorker = () => new Worker(new URL('./scanWorker.js', import.meta.url), { type: 'module' });
+
+/** A job whose Worker ended before it answered: a crash, or terminate (Stop, a new start). */
+class WorkerLostError extends Error {
+  constructor(cause) {
+    super(SCAN_FAILED, { cause });
+  }
+}
+/** The jobs each Worker still owes an answer, by their failure callback: ending the Worker fails them. */
+const owed = new Map();
 
 let worker = null;
 let ready = null;
@@ -71,6 +85,9 @@ export function resetScanWorker() {
 
 function discard(w) {
   w.terminate();
+  const jobs = owed.get(w);
+  owed.delete(w);
+  for (const fail of jobs ?? []) fail(new WorkerLostError('the Worker ended'));
   if (refinable?.worker === w) setRefinable(null);
   if (worker === w) {
     worker = null;
@@ -141,6 +158,12 @@ function postJob(w, message, { onProgress, signal }) {
       w.removeEventListener('error', onCrash);
       w.removeEventListener('messageerror', onCrash);
       signal?.removeEventListener('abort', onAbort);
+      owed.get(w)?.delete(onGone);
+    };
+    // The Worker was ended for another job's sake (Stop) or by a new start.
+    const onGone = (error) => {
+      cleanup();
+      reject(error);
     };
     const onMessage = ({ data }) => {
       if (data?.id !== id) return;
@@ -151,7 +174,7 @@ function postJob(w, message, { onProgress, signal }) {
     const onCrash = (event) => {
       cleanup();
       discard(w);
-      reject(new Error(SCAN_FAILED, { cause: event?.message ?? event }));
+      reject(new WorkerLostError(event?.message ?? event));
     };
     const onAbort = () => {
       cleanup();
@@ -162,6 +185,8 @@ function postJob(w, message, { onProgress, signal }) {
     w.addEventListener('error', onCrash);
     w.addEventListener('messageerror', onCrash);
     signal?.addEventListener('abort', onAbort, { once: true });
+    if (!owed.has(w)) owed.set(w, new Set());
+    owed.get(w).add(onGone);
     w.postMessage(message);
   });
 }
@@ -230,4 +255,75 @@ export async function runRefineJob(scanId, { onProgress = () => {}, signal } = {
     return out;
   }
   return postJob(held.worker, { type: 'refine', id: nextId++, scanId }, { onProgress, signal });
+}
+
+/** An area request a newer one replaced before it started: it was for ends no longer marked. */
+export class AreaSupersededError extends Error {
+  code = 'area-superseded';
+  constructor() {
+    super('A newer pair of ends replaced this one.');
+    this.name = 'AreaSupersededError';
+  }
+}
+
+// One area search at a time in the Worker; of the asks waiting behind it, only the newest is kept:
+// a search cannot be stopped once begun (it runs to its end, and is kept for its ends), but one
+// for ends replaced while it waited never starts.
+let areaRunning = false;
+let areaWaiting = null;
+
+/**
+ * Search the area between two ends (routingAreas.js routingArea) in the scan Worker. Resolves with
+ * its areaSummary, or with null when no Worker can answer (none can start, it crashed or was ended):
+ * the caller then searches on the page. Rejects with the search's own error (as rebuilt from the
+ * Worker), or with AreaSupersededError when a newer ask replaced this one before it started.
+ * @param {{ lat: number, lon: number }} start
+ * @param {{ lat: number, lon: number }} finish
+ * @param {{ createWorker?: () => Worker }} [options]
+ * @returns {Promise<object | null>}
+ */
+export function runAreaJob(start, finish, { createWorker } = {}) {
+  return new Promise((resolve, reject) => {
+    areaWaiting?.reject(new AreaSupersededError());
+    areaWaiting = { start, finish, createWorker, resolve, reject };
+    void nextAreaJob();
+  });
+}
+
+async function nextAreaJob() {
+  if (areaRunning || !areaWaiting) return;
+  const job = areaWaiting;
+  areaWaiting = null;
+  areaRunning = true;
+  try {
+    job.resolve(await areaInWorker(job));
+  } catch (error) {
+    job.reject(error);
+  } finally {
+    areaRunning = false;
+    void nextAreaJob();
+  }
+}
+
+async function areaInWorker({ start, finish, createWorker }) {
+  const make = createWorker ?? (typeof Worker === 'function' ? defaultWorker : null);
+  const w = make && !unavailable ? await startWorker(make) : null;
+  if (!w) return null;
+  try {
+    return await postJob(w, { type: 'area', id: nextId++, start, finish }, { onProgress: () => {} });
+  } catch (error) {
+    if (error instanceof WorkerLostError) return null;
+    throw error;
+  }
+}
+
+/** Whether the area search can be lent a Worker now (the page's own fallback rules for the scan). */
+export const areaWorkerUsable = () => !unavailable && globalThis.__deepweatherScanInPage !== true && typeof Worker === 'function';
+
+registerAreaWorker({ usable: areaWorkerUsable, run: (start, finish) => runAreaJob(start, finish) });
+
+/** Forget a waiting area ask and the running one's turn (tests). */
+export function resetAreaJobsForTests() {
+  areaWaiting = null;
+  areaRunning = false;
 }

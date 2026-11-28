@@ -1,7 +1,5 @@
-import {
-  EndTooFarFromWaterError, forecastRunGone, passageMaxHours, polarFromRelease, routeBbox, routingWindow, snapEndsToSea,
-} from '@deepweather/engine';
-import { landMaskForBbox } from './landMask.js';
+import { forecastRunGone, passageMaxHours, polarFromRelease } from '@deepweather/engine';
+import { areaWithMask } from './routingAreas.js';
 import { forecastStore, friendlyForecastError } from './forecastStore.js';
 import { preparedRun } from './preparedRun.js';
 import { loadPreparedCurrent } from './preparedCurrent.js';
@@ -109,55 +107,6 @@ async function loadPolar(polarId) {
   }
 }
 
-/**
- * Where a computed route between `start` and `finish` is searched: the ends snapped on the
- * route box's coastline window, then the route box or a larger window when the ends' water
- * runs off its edge (routingWindow), with its land mask and horizon. Compute and Scan read the
- * forecast over `bbox`; the download quote counts the same box. `start` or `finish` is null when
- * no water lies near that end (then `bbox` is the route box).
- *
- * Also `moved`, how far each end moved from the point marked to where the route starts or ends
- * (metres; the planner shows a move over END_MOVE_SHOWN_M), and `wayBeyond` when the ends'
- * water runs off the edge of every window tried (a route that fails then says the way leaves
- * the area searched: routeOnOneCurrent). On the detailed coastline an end that would move more
- * than 5 nm throws EndTooFarFromWaterError: no route is computed for it.
- * @param {{ lat: number, lon: number }} start
- * @param {{ lat: number, lon: number }} finish
- * @param {object} [routeBox] routeBbox(start, finish), when the caller already has it
- */
-export async function routingArea(start, finish, routeBox = routeBbox(start, finish)) {
-  const straightHours = passageMaxHours(start, finish);
-  const routeBoxMask = await coastline(routeBox);
-  const snapped = snapEndsToSea(routeBoxMask, start, finish);
-  const { start: snappedStart, finish: snappedFinish } = snapped;
-  const moved = { start_m: snapped.moved_m.start, finish_m: snapped.moved_m.finish };
-  if (!snappedStart || !snappedFinish) {
-    return { bbox: routeBox, landMask: routeBoxMask, maxHours: straightHours, start: snappedStart, finish: snappedFinish, moved, wayBeyond: false };
-  }
-  if (snapped.beyond_cap) throw new EndTooFarFromWaterError(snapped.beyond_cap);
-  // The route box, or a larger window when the ends' water runs off its edge (round a headland
-  // the box leaves out); the forecast is read over the window the route is searched on.
-  const { bbox, landMask, maxHours, wayBeyond } = await routingWindow({
-    bbox: routeBox, landMask: routeBoxMask, start: snappedStart, finish: snappedFinish,
-    maxHours: straightHours, maskFor: coastline,
-  });
-  return { bbox, landMask, maxHours, start: snappedStart, finish: snappedFinish, moved, wayBeyond };
-}
-
-/** The coastline window for `box`, with the planner's message when it cannot be loaded. */
-async function coastline(box) {
-  try {
-    return await landMaskForBbox(box);
-  } catch (error) {
-    throw new Error(
-      error instanceof Error && /coastline|decompress/i.test(error.message)
-        ? error.message
-        : "Couldn't load the coastline data needed to compute a route",
-      { cause: error },
-    );
-  }
-}
-
 export async function loadRoutingInputs({
   start,
   finish,
@@ -172,7 +121,6 @@ export async function loadRoutingInputs({
 }) {
   const polar = await loadPolar(polarId);
 
-  const routeBox = routeBbox(start, finish);
   const straightHours = passageMaxHours(start, finish);
   const departureMs = Date.parse(departureIso);
   const remaining = Math.floor((now() + FORECAST_HOURS * 3600_000 - departureMs) / 3600_000);
@@ -182,7 +130,8 @@ export async function loadRoutingInputs({
   }
 
   onProgress('loading coastline');
-  const area = await routingArea(start, finish, routeBox);
+  // The area the download quote worked out for these ends, when it did (routingAreas.js).
+  const area = await areaWithMask(start, finish);
   if (!area.start || !area.finish) {
     throw new Error('Click a point in open water near both ends of the passage');
   }

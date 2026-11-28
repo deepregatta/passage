@@ -51,6 +51,33 @@ beforeEach(async () => {
   prepareAnalysisInputs.mockReset().mockImplementation(async (draft) => ({ ...draft, store, tileRuns: {}, inputRecords: [] }));
 });
 
+describe('the area search across the Worker boundary', () => {
+  const START = { lat: 50, lon: -2 };
+  const FINISH = { lat: 49, lon: -3 };
+  async function areaViaWorker(area) {
+    const messages = [];
+    const handle = createScanHandler((message) => messages.push(structuredClone(message)), { area });
+    await handle(structuredClone({ type: 'area', id: 3, start: START, finish: FINISH }));
+    return messages;
+  }
+
+  it('answers with the area found on its thread, without its land mask', async () => {
+    const landMask = { kind: 'land_cells', lat0: 48, lon0: -4, dlat: 0.01, dlon: 0.01, nlat: 300, nlon: 300, fine_index_id: 'nweu', landAt: () => false };
+    const area = vi.fn(async () => ({ bbox: { minLat: 48, maxLat: 51, minLon: -4, maxLon: -1 }, landMask, maxHours: 60, start: START, finish: FINISH }));
+    const [done] = await areaViaWorker(area);
+    expect(area).toHaveBeenCalledWith(START, FINISH);
+    expect(done).toMatchObject({ type: 'done', id: 3, out: { maxHours: 60, start: START, mask: { kind: 'land_cells', nlat: 300, fineIndexId: 'nweu' } } });
+    expect(done.out).not.toHaveProperty('landMask');
+  });
+
+  it('answers with the search\'s failure, its message and code kept', async () => {
+    const error = Object.assign(new Error('No open water within 5 nm of the finish on the detailed coastline. Mark a finish at sea, or use Draw my route.'),
+      { code: 'end-too-far' });
+    const [failed] = await areaViaWorker(async () => { throw error; });
+    expect(failed).toMatchObject({ type: 'error', id: 3, error: { message: error.message, code: 'end-too-far' } });
+  });
+});
+
 describe('the scan across the Worker boundary', () => {
   it.each(['compute', 'draw'])('returns the same %s comparison as the page running it itself', async (mode) => {
     const inPage = await runScanAction(request(mode), { store });

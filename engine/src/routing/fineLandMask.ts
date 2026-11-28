@@ -138,8 +138,17 @@ export function routingLandMask(coarse: CoarseLandOutline, fine: FineLandIndex |
         const k = bi * bcols + bj;
         if (blockState[k] === 0) {
           let land = false;
+          const j0 = bj * BLOCK;
+          const j1 = Math.min(nlon, (bj + 1) * BLOCK) - 1;
+          // The block's columns in one tile column: each row's bits read a byte at a time.
+          const oneTileColumn = colTile[j0] === colTile[j1];
           for (let i = bi * BLOCK; i < Math.min(nlat, (bi + 1) * BLOCK) && !land; i++) {
-            for (let j = bj * BLOCK; j < Math.min(nlon, (bj + 1) * BLOCK) && !land; j++) land = mask.landAt(i, j);
+            const tile = oneTileColumn ? grid[rowTile[i]! + colTile[j0]!] : null;
+            if (tile) {
+              land = anyBitSet(tile.bits, rowInTile[i]! * tile.rowBytes, colInTile[j0]!, colInTile[j1]!);
+              continue;
+            }
+            for (let j = j0; j <= j1 && !land; j++) land = mask.landAt(i, j);
           }
           blockState[k] = land ? 2 : 1;
         }
@@ -155,6 +164,81 @@ export function routingLandMask(coarse: CoarseLandOutline, fine: FineLandIndex |
       const bit = outlineRowBit[i]! + outlineCol[j]!;
       return ((bytes[Math.floor(bit / 8)]! >> (bit % 8)) & 1) === 1;
     },
+    seaRunsInRow(i: number, visit: (j0: number, j1: number) => void): void {
+      // The row's columns in spans of one tile column: fine bits read eight at a time where a
+      // whole byte is land or sea, outline cells one per lonRatio columns (as landAt reads them).
+      const spans = columnSpans();
+      const rowBit = outlineRowBit[i]!;
+      for (let s = 0; s < spans.length; s += 3) {
+        const first = spans[s]!;
+        const last = spans[s + 1]!;
+        const tile = grid[rowTile[i]! + spans[s + 2]!];
+        let run = -1;
+        if (tile) {
+          const bits = tile.bits;
+          const rowOffset = rowInTile[i]! * tile.rowBytes;
+          let col = colInTile[first]!;
+          for (let j = first; j <= last;) {
+            if ((col & 7) === 0 && j + 7 <= last) {
+              const byte = bits[rowOffset + (col >> 3)]!;
+              if (byte === 0xff || byte === 0) {
+                if (byte === 0) {
+                  if (run < 0) run = j;
+                } else if (run >= 0) {
+                  visit(run, j - 1);
+                  run = -1;
+                }
+                j += 8;
+                col += 8;
+                continue;
+              }
+            }
+            if (((bits[rowOffset + (col >> 3)]! >> (col & 7)) & 1) === 0) {
+              if (run < 0) run = j;
+            } else if (run >= 0) {
+              visit(run, j - 1);
+              run = -1;
+            }
+            j += 1;
+            col += 1;
+          }
+        } else {
+          for (let j = first; j <= last;) {
+            const end = Math.min(last, (Math.floor(j / lonRatio) + 1) * lonRatio - 1);
+            const bit = rowBit + outlineCol[j]!;
+            if (((bytes[Math.floor(bit / 8)]! >> (bit % 8)) & 1) === 0) {
+              if (run < 0) run = j;
+            } else if (run >= 0) {
+              visit(run, j - 1);
+              run = -1;
+            }
+            j = end + 1;
+          }
+        }
+        if (run >= 0) visit(run, last);
+      }
+    },
+  };
+  // Runs of window columns in one tile column: [first, last, tile column] triples, made on first use.
+  let spansMade: number[] | null = null;
+  const columnSpans = () => {
+    if (spansMade) return spansMade;
+    const spans: number[] = [];
+    for (let j = 0; j < nlon; j++) {
+      if (j === 0 || colTile[j] !== colTile[j - 1]) spans.push(j, j, colTile[j]!);
+      else spans[spans.length - 2] = j;
+    }
+    return (spansMade = spans);
   };
   return mask;
+}
+
+/** Whether any of the bits c0..c1 (inclusive, least significant bit first) of the row at `offset` is set. */
+function anyBitSet(bits: Uint8Array, offset: number, c0: number, c1: number): boolean {
+  const b0 = c0 >> 3;
+  const b1 = c1 >> 3;
+  if (b0 === b1) return ((bits[offset + b0]! >> (c0 & 7)) & ((1 << (c1 - c0 + 1)) - 1)) !== 0;
+  if (bits[offset + b0]! >> (c0 & 7) !== 0) return true;
+  for (let b = b0 + 1; b < b1; b++) if (bits[offset + b] !== 0) return true;
+  return (bits[offset + b1]! & ((1 << ((c1 & 7) + 1)) - 1)) !== 0;
 }

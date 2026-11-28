@@ -3,12 +3,16 @@
 import { pinForecastStore } from './pinnedForecast.js';
 import { runRefineAction, runScanAction } from './scanAction.js';
 import { REFINE_UNAVAILABLE_CODE, serializeError } from './scanMessages.js';
+import { areaSummary, routingAreaFor } from './routingAreas.js';
 
 /**
  * @param {(message: object) => void} post
- * @param {{ pinStore?: typeof pinForecastStore, run?: typeof runScanAction, refine?: typeof runRefineAction }} [deps]
+ * @param {{ pinStore?: typeof pinForecastStore, run?: typeof runScanAction, refine?: typeof runRefineAction,
+ *   area?: typeof routingAreaFor }} [deps]
  */
-export function createScanHandler(post, { pinStore = pinForecastStore, run = runScanAction, refine = runRefineAction } = {}) {
+export function createScanHandler(post, {
+  pinStore = pinForecastStore, run = runScanAction, refine = runRefineAction, area = routingAreaFor,
+} = {}) {
   // The last finished comparison's inputs, for one refinement of it ({id, context}).
   // Held here, on this thread: they never cross back to the page.
   let held = null;
@@ -30,6 +34,17 @@ export function createScanHandler(post, { pinStore = pinForecastStore, run = run
       try {
         const out = await refine(context, { onProgress: (step) => post({ type: 'progress', id, step }) });
         post({ type: 'done', id, out });
+      } catch (error) {
+        post({ type: 'error', id, error: serializeError(error) });
+      }
+      return;
+    }
+    if (data?.type === 'area') {
+      // Searched and kept on this thread (nothing lends it a Worker here): a comparison of the
+      // same ends then routes on this very area.
+      const { id, start, finish } = data;
+      try {
+        post({ type: 'done', id, out: areaSummary(await area(start, finish)) });
       } catch (error) {
         post({ type: 'error', id, error: serializeError(error) });
       }

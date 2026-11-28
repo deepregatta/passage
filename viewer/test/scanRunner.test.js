@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { forecastRunGone, ForecastRunGoneError } from '@deepweather/engine';
 import { runRefineAction, runScanAction } from '../src/lib/scanAction.js';
 import {
-  refinableSnapshot, refineHeld, releaseRefinable, resetScanWorker, runRefineJob, runScanJob, SCAN_FAILED, ScanCancelledError, subscribeRefinable,
+  AreaSupersededError, refinableSnapshot, refineHeld, releaseRefinable, resetAreaJobsForTests, resetScanWorker, runAreaJob, runRefineJob, runScanJob,
+  SCAN_FAILED, ScanCancelledError, subscribeRefinable,
 } from '../src/lib/scanRunner.js';
 import { RefineUnavailableError, serializeError } from '../src/lib/scanMessages.js';
 
@@ -41,6 +42,7 @@ const posted = async (worker) => vi.waitFor(() => expect(worker.posted).toHaveLe
 beforeEach(() => {
   FakeWorker.instances = [];
   resetScanWorker();
+  resetAreaJobsForTests();
   runScanAction.mockReset().mockResolvedValue({ inPage: true });
   runRefineAction.mockReset().mockResolvedValue({ refinedInPage: true });
 });
@@ -269,5 +271,76 @@ describe('runRefineJob: one refinement of a comparison, where its inputs are hel
     expect(runRefineAction).toHaveBeenCalledWith(context, { onProgress });
     await expect(runRefineJob(scanId)).rejects.toBeInstanceOf(RefineUnavailableError);
     expect(runRefineAction).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('runAreaJob: the area search in the scan Worker', () => {
+  const START = { lat: 50, lon: -2 };
+  const FINISH = { lat: 49, lon: -3 };
+  const SUMMARY = { bbox: { minLat: 48, maxLat: 51, minLon: -4, maxLon: -1 }, maxHours: 60, start: START, finish: FINISH };
+  const fake = () => new FakeWorker();
+  const areaPosts = (worker) => worker.posted.filter((m) => m.type === 'area');
+
+  it('asks the Worker for these ends and resolves with what it found', async () => {
+    const job = runAreaJob(START, FINISH, { createWorker: fake });
+    const [worker] = FakeWorker.instances;
+    await posted(worker);
+    expect(worker.posted[0]).toMatchObject({ type: 'area', start: START, finish: FINISH });
+    worker.reply({ type: 'done', out: SUMMARY });
+    await expect(job).resolves.toEqual(SUMMARY);
+  });
+
+  it('runs one search at a time, and drops an ask replaced while it waited without starting it', async () => {
+    const first = runAreaJob(START, FINISH, { createWorker: fake });
+    const [worker] = FakeWorker.instances;
+    await posted(worker);
+    const replaced = runAreaJob({ lat: 1, lon: 1 }, { lat: 2, lon: 2 }, { createWorker: fake });
+    const newest = runAreaJob({ lat: 3, lon: 3 }, { lat: 4, lon: 4 }, { createWorker: fake });
+    await expect(replaced).rejects.toBeInstanceOf(AreaSupersededError);
+    expect(areaPosts(worker)).toHaveLength(1);
+    const firstId = worker.posted[0].id;
+    worker.reply({ type: 'done', out: SUMMARY });
+    await expect(first).resolves.toEqual(SUMMARY);
+    await vi.waitFor(() => expect(areaPosts(worker)).toHaveLength(2));
+    expect(areaPosts(worker)[1]).toMatchObject({ start: { lat: 3, lon: 3 }, finish: { lat: 4, lon: 4 } });
+    // A second answer under the first ask's id is not the newest ask's.
+    worker.emit('message', { data: { type: 'done', id: firstId, out: { stale: true } } });
+    worker.reply({ type: 'done', out: { ...SUMMARY, start: { lat: 3, lon: 3 } } });
+    await expect(newest).resolves.toMatchObject({ start: { lat: 3, lon: 3 } });
+  });
+
+  it('gives way when a comparison is stopped: the Worker ends and the page searches itself', async () => {
+    const controller = new AbortController();
+    const scan = runScanJob(REQUEST, { store: store(), createWorker: fake, signal: controller.signal });
+    const [worker] = FakeWorker.instances;
+    await posted(worker);
+    const area = runAreaJob(START, FINISH, { createWorker: fake });
+    await vi.waitFor(() => expect(areaPosts(worker)).toHaveLength(1));
+    controller.abort();
+    await expect(scan).rejects.toBeInstanceOf(ScanCancelledError);
+    await expect(area).resolves.toBeNull();
+    expect(worker.terminated).toBe(true);
+  });
+
+  it('resolves with null, for the page to search, when the Worker crashes or none can start', async () => {
+    const crashed = runAreaJob(START, FINISH, { createWorker: fake });
+    const [worker] = FakeWorker.instances;
+    await posted(worker);
+    worker.emit('error', { message: 'out of memory' });
+    await expect(crashed).resolves.toBeNull();
+    resetScanWorker();
+    await expect(runAreaJob(START, FINISH, { createWorker: () => { throw new Error('module workers unsupported'); } })).resolves.toBeNull();
+  });
+
+  it('fails with the search\'s own error, as the page would have', async () => {
+    const job = runAreaJob(START, FINISH, { createWorker: fake });
+    const [worker] = FakeWorker.instances;
+    await posted(worker);
+    const cap = Object.assign(new Error('No open water within 5 nm of the start on the detailed coastline. Mark a start at sea, or use Draw my route.'),
+      { name: 'EndTooFarFromWaterError', code: 'end-too-far' });
+    worker.reply({ type: 'error', error: serializeError(cap) });
+    const error = await job.catch((e) => e);
+    expect(error).toMatchObject({ message: cap.message, code: 'end-too-far' });
+    expect(worker.terminated).toBe(false);
   });
 });

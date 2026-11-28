@@ -2,6 +2,7 @@ import {
   decodeLandIndexTile, fnv1a64Hex, parseLandIndexManifest, routingLandMask, windowLandMask,
 } from '@deepweather/engine';
 import { FINE_LAND_ENABLED, FINE_LAND_INDEX } from './fineLandSwitch.js';
+import { markOutlineInstead } from './outlineInstead.js';
 
 export { FINE_LAND_ENABLED, FINE_LAND_INDEX };
 
@@ -131,7 +132,9 @@ export async function landMaskForBbox(bbox, { fine = FINE_LAND_ENABLED, timeoutM
     throw error;
   });
   const coarse = await packedMaskPromise;
-  if (!fine || Date.now() < fineStalledUntil) return windowLandMask(coarse.bytes, coarse.metadata, bbox);
+  if (!fine) return windowLandMask(coarse.bytes, coarse.metadata, bbox);
+  const outline = () => markOutlineInstead(windowLandMask(coarse.bytes, coarse.metadata, bbox));
+  if (Date.now() < fineStalledUntil) return outline();
   // One deadline for the whole load: when it passes, every fetch of it is aborted.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new FineStall(`the fine routing index: no answer within ${timeoutMs} ms`)), timeoutMs);
@@ -140,7 +143,7 @@ export async function landMaskForBbox(bbox, { fine = FINE_LAND_ENABLED, timeoutM
   } catch (error) {
     if (error instanceof FineStall) fineStalledUntil = Date.now() + FINE_STALL_PAUSE_MS;
     // The outline alone, as before the fine index: never sea where the fine data is missing.
-    return windowLandMask(coarse.bytes, coarse.metadata, bbox);
+    return outline();
   } finally {
     clearTimeout(timer);
   }

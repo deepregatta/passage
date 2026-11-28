@@ -38,9 +38,19 @@ export interface LandCellMask {
    * [bi·size, (bi+1)·size) x [bj·size, (bj+1)·size) inside the grid, is land.
    */
   blocks?: { size: number; anyLandAt(bi: number, bj: number): boolean };
+  /**
+   * The sea cells of row i, 0 <= i < nlat, as runs of columns: visit(j0, j1) for each run of sea
+   * cells j0..j1 (inclusive), left to right, together exactly the row's sea cells (a run may be
+   * cut in two). A faster way to read a whole row than landAt cell by cell (absent: landAt).
+   */
+  seaRunsInRow?(i: number, visit: (j0: number, j1: number) => void): void;
 }
 
-/** Any land mask the router and its helpers read. */
+/**
+ * Any land mask the router and its helpers read. A mask is read-only once read: the router and
+ * seaJoinsPoints keep what they worked out with the mask object (edge checks, sea fills), so a
+ * changed coastline is a new mask.
+ */
 export type RoutingLandMask = LandMask | LandCellMask;
 
 /** Whether in-grid cell (i, j) is land, for either kind of mask. */
@@ -48,6 +58,25 @@ export function landAtOf(mask: RoutingLandMask): (i: number, j: number) => boole
   if (mask.kind === 'land_cells') return mask.landAt;
   const { land, nlon } = mask;
   return (i, j) => land[i * nlon + j] === 1;
+}
+
+/** The runs of sea cells of row i of `mask`, as LandCellMask.seaRunsInRow gives them, for either kind of mask. */
+export function seaRunsInRow(mask: RoutingLandMask, i: number, visit: (j0: number, j1: number) => void): void {
+  if (mask.kind === 'land_cells' && mask.seaRunsInRow) {
+    mask.seaRunsInRow(i, visit);
+    return;
+  }
+  const landAt = landAtOf(mask);
+  let run = -1;
+  for (let j = 0; j < mask.nlon; j++) {
+    if (!landAt(i, j)) {
+      if (run < 0) run = j;
+    } else if (run >= 0) {
+      visit(run, j - 1);
+      run = -1;
+    }
+  }
+  if (run >= 0) visit(run, mask.nlon - 1);
 }
 
 /**
@@ -278,7 +307,7 @@ export function seaJoinsPoints(
   if (!answers) seaJoinsAnswers.set(mask, (answers = new Map()));
   const key = `${from} ${to} ${outsideIsSea}`;
   let answer = answers.get(key);
-  if (answer === undefined) answers.set(key, (answer = seaJoinsCells(from, to, rows, cols, seaAt)));
+  if (answer === undefined) answers.set(key, (answer = seaJoinsCells(mask, outsideIsSea, from, to, rows, cols, seaAt)));
   return answer;
 }
 
@@ -318,20 +347,21 @@ export interface SeaWay {
  * for where a search needs room and how long its horizon must be; never a route.
  */
 export function seaWay(mask: RoutingLandMask, a: { lat: number; lon: number }, b: { lat: number; lon: number }): SeaWay | null {
-  const landAt = landAtOf(mask);
   const size = Math.max(1, Math.ceil(Math.sqrt((mask.nlat * mask.nlon) / SEA_FILL_MAX_CELLS)));
   const rows = Math.ceil(mask.nlat / size);
   const cols = Math.ceil(mask.nlon / size);
   const sea = new Uint8Array(rows * cols);
-  if (size === 1) {
-    for (let i = 0; i < rows; i++) for (let j = 0; j < cols; j++) sea[i * cols + j] = landAt(i, j) ? 0 : 1;
-  } else {
-    for (let i = 0; i < mask.nlat; i++) {
-      for (let j = 0; j < mask.nlon; j++) {
-        const block = Math.floor(i / size) * cols + Math.floor(j / size);
-        if (!sea[block] && !landAt(i, j)) sea[block] = 1;
-      }
-    }
+  // A block is sea when any cell of it is (a cell is its own block when size is 1).
+  let rowBase = 0;
+  const mark = size === 1
+    ? (j0: number, j1: number) => { sea.fill(1, rowBase + j0, rowBase + j1 + 1); }
+    : (j0: number, j1: number) => {
+      const b1 = Math.floor(j1 / size);
+      for (let b = Math.floor(j0 / size); b <= b1; b++) sea[rowBase + b] = 1;
+    };
+  for (let i = 0; i < mask.nlat; i++) {
+    rowBase = Math.floor(i / size) * cols;
+    seaRunsInRow(mask, i, mark);
   }
   const blockOf = (p: { lat: number; lon: number }) => {
     const i = Math.round((p.lat - mask.lat0) / mask.dlat);
@@ -441,27 +471,66 @@ export function seaWay(mask: RoutingLandMask, a: { lat: number; lon: number }, b
 /** seaJoinsPoints' answers by mask, then by end cells and outsideIsSea. */
 const seaJoinsAnswers = new WeakMap<RoutingLandMask, Map<string, boolean>>();
 
-/** seaJoinsPoints between two sea cells of the padded grid. */
-function seaJoinsCells(from: number, to: number, rows: number, cols: number, seaAt: (cell: number) => boolean): boolean {
+/** seaJoinsPoints between two sea cells of the padded grid (rows x cols: the mask with a ring round it). */
+function seaJoinsCells(
+  mask: RoutingLandMask, outsideIsSea: boolean, from: number, to: number, rows: number, cols: number,
+  seaAt: (cell: number) => boolean,
+): boolean {
   const total = rows * cols;
   if (total <= SEA_FILL_MAX_CELLS) return fill(from, to, rows, cols, seaAt, total) !== 'apart';
-  // A pocket around either end, filled to its last cell without meeting the other end.
-  if (fill(from, to, rows, cols, seaAt, SEA_FILL_END_BUDGET) === 'apart') return false;
-  if (fill(to, from, rows, cols, seaAt, SEA_FILL_END_BUDGET) === 'apart') return false;
-  // Blocks of size × size cells.
+  // A pocket around either end, filled to its last cell without meeting the other end. A fill that
+  // meets the other end has found the way: the fill over blocks below would find it too (every
+  // block a sea path runs through holds a sea cell), so the answer is already known.
+  const fromEnd = fill(from, to, rows, cols, seaAt, SEA_FILL_END_BUDGET);
+  if (fromEnd !== 'unknown') return fromEnd === 'joined';
+  const toEnd = fill(to, from, rows, cols, seaAt, SEA_FILL_END_BUDGET);
+  if (toEnd !== 'unknown') return toEnd === 'joined';
+  // Blocks of size × size cells, a block sea when any cell of it is.
   const size = Math.ceil(Math.sqrt(total / SEA_FILL_MAX_CELLS));
   const brows = Math.ceil(rows / size);
   const bcols = Math.ceil(cols / size);
-  const seaBlock = new Uint8Array(brows * bcols);
-  for (let i = 0; i < rows; i++) {
-    const rowBase = Math.floor(i / size) * bcols;
-    for (let j = 0; j < cols; j++) {
-      const block = rowBase + Math.floor(j / size);
-      if (!seaBlock[block] && seaAt(i * cols + j)) seaBlock[block] = 1;
+  const seaBlock = new Uint8Array(innerSeaBlocks(mask, size, brows, bcols));
+  if (outsideIsSea) {
+    // The ring's cells are sea: every block holding one of them is.
+    seaBlock.fill(1, 0, bcols);
+    seaBlock.fill(1, Math.floor((rows - 1) / size) * bcols, (Math.floor((rows - 1) / size) + 1) * bcols);
+    const lastCol = Math.floor((cols - 1) / size);
+    for (let bi = 0; bi < brows; bi++) {
+      seaBlock[bi * bcols] = 1;
+      seaBlock[bi * bcols + lastCol] = 1;
     }
   }
   const blockOf = (cell: number) => Math.floor(Math.floor(cell / cols) / size) * bcols + Math.floor((cell % cols) / size);
   return fill(blockOf(from), blockOf(to), brows, bcols, (block) => seaBlock[block] === 1, brows * bcols) !== 'apart';
+}
+
+/** The blocks innerSeaBlocks worked out, by mask, then by block size. */
+const innerSeaBlocksByMask = new WeakMap<RoutingLandMask, Map<number, Uint8Array>>();
+
+/**
+ * Over the mask's padded grid (a ring of cells round it) cut into size × size blocks
+ * (brows x bcols): 1 for a block holding a sea cell of the mask, the ring left out. Kept with the
+ * mask: both of seaWayInWindow's questions read it. Read row by row in runs of sea cells.
+ */
+function innerSeaBlocks(mask: RoutingLandMask, size: number, brows: number, bcols: number): Uint8Array {
+  let bySize = innerSeaBlocksByMask.get(mask);
+  if (!bySize) innerSeaBlocksByMask.set(mask, (bySize = new Map()));
+  let blocks = bySize.get(size);
+  if (blocks) return blocks;
+  blocks = new Uint8Array(brows * bcols);
+  const seaBlocks = blocks;
+  let rowBase = 0;
+  // Padded cell (i + 1, j + 1) is mask cell (i, j).
+  const mark = (j0: number, j1: number) => {
+    const b1 = Math.floor((j1 + 1) / size);
+    for (let b = Math.floor((j0 + 1) / size); b <= b1; b++) seaBlocks[rowBase + b] = 1;
+  };
+  for (let i = 0; i < mask.nlat; i++) {
+    rowBase = Math.floor((i + 1) / size) * bcols;
+    seaRunsInRow(mask, i, mark);
+  }
+  bySize.set(size, blocks);
+  return blocks;
 }
 
 /**
@@ -481,19 +550,25 @@ function fill(
   let visited = 1;
   stack[top++] = start;
   mark(start);
+  // A neighbour taken: false when the budget runs out first.
+  const visit = (n: number) => {
+    if (!unseen(n) || !seaAt(n)) return true;
+    if (visited >= budget) return false;
+    mark(n);
+    visited += 1;
+    stack[top++] = n;
+    return true;
+  };
   while (top > 0) {
     const cell = stack[--top]!;
     if (cell === goal) return 'joined';
     const i = Math.floor(cell / cols);
     const j = cell % cols;
-    const next = [i > 0 ? cell - cols : -1, i < rows - 1 ? cell + cols : -1, j > 0 ? cell - 1 : -1, j < cols - 1 ? cell + 1 : -1];
-    for (const n of next) {
-      if (n < 0 || !unseen(n) || !seaAt(n)) continue;
-      if (visited >= budget) return 'unknown';
-      mark(n);
-      visited += 1;
-      stack[top++] = n;
-    }
+    // North, south, west, east, in that order.
+    if (i > 0 && !visit(cell - cols)) return 'unknown';
+    if (i < rows - 1 && !visit(cell + cols)) return 'unknown';
+    if (j > 0 && !visit(cell - 1)) return 'unknown';
+    if (j < cols - 1 && !visit(cell + 1)) return 'unknown';
   }
   return 'apart';
 }

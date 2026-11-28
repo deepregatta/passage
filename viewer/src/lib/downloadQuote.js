@@ -17,42 +17,28 @@ import {
   auditSamplePlan, auditTileRequests, candidateDepartures, currentGridBbox, quoteTileDownload, routeBbox, routingTileRequests,
 } from '@deepweather/engine';
 import { fmtGribBytes } from './gribExport.js';
-import { routingArea } from './routingInputs.js';
+import { clearRoutingAreasForTests, routingAreaFor } from './routingAreas.js';
 import { scanDateWindow } from './scanWindow.js';
 
 const NONE = Object.freeze({ compute: null, scan: null, check: null, refine: null });
 
 /**
  * The box a computed route between two endpoints reads its forecast over: the route box, or the
- * larger window the planner routes on when the ends' water runs off the box's edge (routingArea,
- * the same steps as Compute's). It reads the coastline outline (about 100 kB, fetched once and then
- * held for Compute too) and runs the window search, a few milliseconds on the outline, at most a
- * few tens. The last few answers are kept, since the page re-quotes every minute and on focus.
- * When the area cannot be worked out (no coastline, no water near an end) it is the route box:
- * Compute then stops before reading any forecast. With the fine routing index switched on, this
- * would also load its tiles and search its finer windows before the quote shows.
+ * larger window the planner routes on when the ends' water runs off the box's edge (the area
+ * Compute routes on, worked out once for these ends and kept: routingAreas.js). On the outline it
+ * reads the coastline outline (about 100 kB, fetched once) and runs the window search, a few
+ * milliseconds, at most a few tens, on the page. With the fine routing index switched on, the search
+ * runs in the scan Worker. When the area cannot be worked out (no coastline, no water near an end)
+ * it is the route box: Compute then stops before reading any forecast; a coastline that cannot be
+ * loaded now is asked for again on the next quote.
  */
-const routingBoxes = new Map();
-const ROUTING_BOXES_KEPT = 4;
 function routingBox(start, finish) {
-  const key = JSON.stringify([start.lat, start.lon, finish.lat, finish.lon]);
-  let box = routingBoxes.get(key);
-  if (!box) {
-    const routeBox = routeBbox(start, finish);
-    // A coastline that cannot be loaded now is asked for again on the next quote.
-    box = routingArea(start, finish, routeBox).then((area) => area.bbox, () => {
-      routingBoxes.delete(key);
-      return routeBox;
-    });
-    routingBoxes.set(key, box);
-    if (routingBoxes.size > ROUTING_BOXES_KEPT) routingBoxes.delete(routingBoxes.keys().next().value);
-  }
-  return box;
+  return routingAreaFor(start, finish).then((area) => area.bbox, () => routeBbox(start, finish));
 }
 
-/** Forget the routing boxes the quote keeps (tests). */
+/** Forget the areas the quote keeps (tests). */
 export function clearRoutingBoxesForTests() {
-  routingBoxes.clear();
+  clearRoutingAreasForTests();
 }
 
 /** The departures of a comparison and the scan the Planner runs for them. */

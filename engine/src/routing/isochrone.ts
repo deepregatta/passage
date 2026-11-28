@@ -69,6 +69,7 @@ export interface RoutingResult {
 }
 
 const MIN_SOG_KT = 0.3;
+
 /** How many rings of graph nodes around an endpoint may connect to it. */
 const ENDPOINT_RINGS = 7;
 
@@ -261,6 +262,27 @@ const LONGEST_EDGE_CELLS = Math.max(...NEIGHBORS.map(([di, dj]) => Math.hypot(di
 const ALTERNATIVE_END_WINDOW_MS = 6 * 3600_000;
 
 /**
+ * The land checks of a graph's edges on one mask (0 not worked out yet, 1 clear, 2 blocked), by
+ * the graph's layers: kept with the mask, so the departures of a comparison, which route on one
+ * mask over one graph, check each edge once. A few graphs are kept per mask.
+ */
+const edgeLandByMask = new WeakMap<RoutingLandMask, Map<string, Uint8Array>>();
+const EDGE_LAND_GRAPHS_KEPT = 4;
+function edgeLandFor(mask: RoutingLandMask, layers: GraphLayer[], slots: number): Uint8Array {
+  let graphs = edgeLandByMask.get(mask);
+  if (!graphs) edgeLandByMask.set(mask, (graphs = new Map()));
+  const key = JSON.stringify(layers.map((L) => [L.lat0, L.lon0, L.res, L.nlat, L.nlon]));
+  let edges = graphs.get(key);
+  if (!edges || edges.length !== slots) {
+    edges = new Uint8Array(slots);
+    graphs.delete(key);
+    graphs.set(key, edges);
+    if (graphs.size > EDGE_LAND_GRAPHS_KEPT) graphs.delete(graphs.keys().next().value!);
+  }
+  return edges;
+}
+
+/**
  * Route `request`. On the fine routing index, when the main grid finds no route (no node near
  * an end joins it, or the search fails) and an end lies in a fine cell, the search runs again
  * with fine end patches (END_PATCH_*): a harbour, a river mouth or a narrows that the main grid
@@ -374,8 +396,19 @@ function routeOnGraph(request: RoutingRequest, withEndPatches: boolean): Routing
   const layerOfNode = new Uint8Array(nodeCount);
   for (let k = 1; k < layers.length; k++) layerOfNode.fill(k, layers[k]!.offset);
   const layerOf = (node: number) => layers[layerOfNode[node]!]!;
-  const latAt = (node: number) => { const L = layerOf(node); return L.lats[Math.floor((node - L.offset) / L.nlon)]!; };
-  const lonAt = (node: number) => { const L = layerOf(node); return L.lons[(node - L.offset) % L.nlon]!; };
+  // Each node's coordinates, read once from its layer's rows and columns (the same numbers).
+  const nodeLat = new Float64Array(nodeCount);
+  const nodeLon = new Float64Array(nodeCount);
+  for (const L of layers) {
+    for (let i = 0; i < L.nlat; i++) {
+      for (let j = 0; j < L.nlon; j++) {
+        nodeLat[L.offset + i * L.nlon + j] = L.lats[i]!;
+        nodeLon[L.offset + i * L.nlon + j] = L.lons[j]!;
+      }
+    }
+  }
+  const latAt = (node: number) => nodeLat[node]!;
+  const lonAt = (node: number) => nodeLon[node]!;
   const pointAt = (node: number) => ({ lat: latAt(node), lon: lonAt(node) });
   const searchable = (node: number) => {
     const L = layerOf(node);
@@ -425,16 +458,42 @@ function routeOnGraph(request: RoutingRequest, withEndPatches: boolean): Routing
 
   const wind = new GridSampler(windGrid);
   const current = currentGrid ? new GridSampler(currentGrid) : null;
+  // The wind and current read at the last (place, time) travel left from: expanding a node leaves
+  // from one place at one time towards each neighbour, so they are read once, not once per leg.
+  // The samplers are pure, so a value kept is the value a new read would give.
+  let readLat = Number.NaN;
+  let readLon = Number.NaN;
+  let readMs = Number.NaN;
+  let readWind: ReturnType<GridSampler['sample']> = null;
+  let readSpeed = 0;
+  let readFrom = 0;
+  let readCurrent: ReturnType<GridSampler['sample']> | undefined;
+  let currentRead = false;
   // Includes the endpoint connections, which previously had zero travel time.
   const travel = (from: { lat: number; lon: number }, to: { lat: number; lon: number }, t: number) => {
     const dist = haversineNm(from.lat, from.lon, to.lat, to.lon);
     if (dist === 0) return { arrivalMs: t, waterNm: 0 };
-    const w = wind.sample(from.lat, from.lon, t);
+    if (from.lat !== readLat || from.lon !== readLon || t !== readMs) {
+      readLat = from.lat;
+      readLon = from.lon;
+      readMs = t;
+      readWind = wind.sample(from.lat, from.lon, t);
+      if (readWind) {
+        readSpeed = Math.hypot(readWind.u_kt, readWind.v_kt);
+        readFrom = windFromDeg(readWind.u_kt, readWind.v_kt);
+      }
+      currentRead = false;
+    }
+    const w = readWind;
     if (!w) return null;
     const heading = bearingDegTrue(from.lat, from.lon, to.lat, to.lon);
-    const stw = boatSpeedKt(polar, Math.hypot(w.u_kt, w.v_kt),
-      Math.abs(wrap180(windFromDeg(w.u_kt, w.v_kt) - heading))) * scaling;
-    const sampled = current?.sample(from.lat, from.lon, t);
+    const stw = boatSpeedKt(polar, readSpeed,
+      Math.abs(wrap180(readFrom - heading))) * scaling;
+    if (!currentRead) {
+      readCurrent = current?.sample(from.lat, from.lon, t);
+      currentRead = true;
+    }
+    const sampled = readCurrent;
     if (sampled === null && request.strictCurrent) throw new CurrentGapError(current!.outsideTimeAxis(t));
     const c = sampled ?? { u_kt: 0, v_kt: 0 };
     const sog = stw + alongCourseComponentKt(c, heading);
@@ -507,31 +566,49 @@ function routeOnGraph(request: RoutingRequest, withEndPatches: boolean): Routing
   arrival[startId] = connection.arrivalMs;
   waterDistance[startId] = connection.waterNm;
 
-  const heap: Array<{ t: number; node: number }> = [{ t: connection.arrivalMs, node: startId }];
+  // A binary heap of (time, node) in two parallel arrays: the same sift steps, and so the same
+  // order of equal times, as a heap of pairs.
+  const heapT: number[] = [connection.arrivalMs];
+  const heapNode: number[] = [startId];
   const push = (t: number, node: number) => {
-    heap.push({ t, node });
-    let k = heap.length - 1;
+    heapT.push(t);
+    heapNode.push(node);
+    let k = heapT.length - 1;
     while (k > 0) {
       const up = (k - 1) >> 1;
-      if (heap[up]!.t <= heap[k]!.t) break;
-      [heap[up], heap[k]] = [heap[k]!, heap[up]!];
+      if (heapT[up]! <= heapT[k]!) break;
+      swapHeap(up, k);
       k = up;
     }
   };
+  const swapHeap = (a: number, b: number) => {
+    const t = heapT[a]!;
+    heapT[a] = heapT[b]!;
+    heapT[b] = t;
+    const node = heapNode[a]!;
+    heapNode[a] = heapNode[b]!;
+    heapNode[b] = node;
+  };
+  // The earliest entry's time is left in poppedT and its node returned.
+  let poppedT = 0;
   const pop = () => {
-    const top = heap[0]!;
-    const last = heap.pop()!;
-    if (heap.length) {
-      heap[0] = last;
+    poppedT = heapT[0]!;
+    const top = heapNode[0]!;
+    const lastT = heapT.pop()!;
+    const lastNode = heapNode.pop()!;
+    const n = heapT.length;
+    if (n) {
+      heapT[0] = lastT;
+      heapNode[0] = lastNode;
       let k = 0;
       for (;;) {
         const l = 2 * k + 1;
         const r = l + 1;
         let m = k;
-        if (l < heap.length && heap[l]!.t < heap[m]!.t) m = l;
-        if (r < heap.length && heap[r]!.t < heap[m]!.t) m = r;
+        if (l < n && heapT[l]! < heapT[m]!) m = l;
+        if (r < n && heapT[r]! < heapT[m]!) m = r;
         if (m === k) break;
-        [heap[m], heap[k]] = [heap[k]!, heap[m]!];
+        swapHeap(m, k);
         k = m;
       }
     }
@@ -628,20 +705,33 @@ function routeOnGraph(request: RoutingRequest, withEndPatches: boolean): Routing
     }
     return { pending, count, best };
   };
-  // The neighbour `to` (-1: none) that expanding `node` would travel to: in the graph, unsettled, sea,
+  // Whether the k-th neighbour `to` of `node` is sea and the leg to it clears land: the same on every
+  // search of this graph on this mask (a departure comparison routes many), so it is worked out once.
+  const edgeLand = landMask ? edgeLandFor(landMask, layers, nodeCount * neighbourCount) : null;
+  const clearOfLand = (node: number, k: number, to: number) => {
+    const slot = node * neighbourCount + k;
+    let known = edgeLand![slot]!;
+    if (known === 0) {
+      const toLat = latAt(to);
+      const toLon = lonAt(to);
+      // Even adjacent sea nodes can straddle land in a finer-resolution mask.
+      const clear = !(isLand(landMask!, toLat, toLon) || offMask(toLat, toLon)) &&
+        !segmentCrossesLand(landMask!, pointAt(node), { lat: toLat, lon: toLon });
+      edgeLand![slot] = known = clear ? 1 : 2;
+    }
+    return known === 1;
+  };
+  // The k-th neighbour `to` (-1: none) that expanding `node` would travel to: in the graph, unsettled, sea,
   // and not across land. Expanding a node reads the weather (and current) there only for such a neighbour.
-  const expandsTo = (node: number, to: number) => {
+  const expandsTo = (node: number, k: number, to: number) => {
     if (to < 0) return false;
     if (settled[to]) return false;
-    const toLat = latAt(to);
-    const toLon = lonAt(to);
-    if (landMask && (isLand(landMask, toLat, toLon) || offMask(toLat, toLon))) return false;
-    // Even adjacent sea nodes can straddle land in a finer-resolution mask.
-    return !(landMask && segmentCrossesLand(landMask, pointAt(node), { lat: toLat, lon: toLon }));
+    return !landMask || clearOfLand(node, k, to);
   };
 
-  while (heap.length) {
-    const { t, node } = pop();
+  while (heapT.length) {
+    const node = pop();
+    const t = poppedT;
     if (settled[node]) continue;
     if (t > deadlineMs) break;
     if (t >= stopAtMs) break;
@@ -653,7 +743,7 @@ function routeOnGraph(request: RoutingRequest, withEndPatches: boolean): Routing
     // stops before the current) is settled and expanded as before: it moves nothing.
     let expands = false;
     if (!searchable(node) && wind.sample(L.lats[i]!, L.lons[j]!, t) !== null) {
-      for (let k = 0; k < neighbourCount && !expands; k++) expands = expandsTo(node, neighbour(L, i, j, node, k));
+      for (let k = 0; k < neighbourCount && !expands; k++) expands = expandsTo(node, k, neighbour(L, i, j, node, k));
     }
     if (expands) {
       settled[node] = 1;
@@ -696,7 +786,7 @@ function routeOnGraph(request: RoutingRequest, withEndPatches: boolean): Routing
 
     for (let k = 0; k < neighbourCount; k++) {
       const nid = neighbour(L, i, j, node, k);
-      if (!expandsTo(node, nid)) continue;
+      if (!expandsTo(node, k, nid)) continue;
       const toLat = latAt(nid);
       const toLon = lonAt(nid);
 

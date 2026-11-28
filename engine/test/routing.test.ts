@@ -401,11 +401,13 @@ describe('isochrone router', () => {
       landMask: mask, resolutionDeg: 0.025,
     };
     expect(() => computeRoute(request)).toThrow('No route found');
-    // Opened by one sea cell (10, 10), the same wall lets the route through that gap.
-    mask.land[10 * nlon + 10] = 0;
-    const { route } = computeRoute(request);
+    // Opened by one sea cell (10, 10), the same wall lets the route through that gap (a new mask:
+    // a mask is read-only once routed on).
+    const opened: LandMask = { ...mask, land: [...land] };
+    opened.land[10 * nlon + 10] = 0;
+    const { route } = computeRoute({ ...request, landMask: opened });
     for (let i = 1; i < route.waypoints.length; i++) {
-      expect(segmentCrossesLand(mask, route.waypoints[i - 1]!, route.waypoints[i]!)).toBe(false);
+      expect(segmentCrossesLand(opened, route.waypoints[i - 1]!, route.waypoints[i]!)).toBe(false);
     }
   });
 

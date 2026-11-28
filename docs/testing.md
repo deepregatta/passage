@@ -356,9 +356,30 @@ passages spanning more 10° tiles than quoted (up to 1 against 4, south of New G
 `downloadQuoteWindow.test.js` quotes that passage on the real outline and compares with the
 tiles `loadRoutingInputs` then fetches. Before the quote shows, it reads the coastline
 outline (about 100 kB, fetched once and then held for Compute) and runs the window search
-(3 ms median, 37 ms at most on the outline); the last four answers are kept, since the page
-re-quotes every minute. With the fine index on it would also load the fine tiles and search
-the finer windows (0.3 s to 3 s on a desktop): measure that on a phone before the switch.
+(3 ms median, 37 ms at most on the outline). Since 2026-11-28 the area is worked out once per
+pair of ends and kept (`routingAreas.js`, the last four pairs, by their exact coordinates and the
+fine switch): Compute and a computed comparison route on the quote's own area, never on one
+worked out for other ends, and an area that failed, or read the outline in place of the fine
+index, is searched again next time. With the fine index on, the search runs in the scan Worker,
+one at a time (an ask replaced while it waits never starts), and the page rebuilds only the
+window's land mask; it searches itself, as before, when no Worker can answer (none starts, it
+crashed, or Stop ended it) or when the mask it reads does not come out as the Worker's.
+`routingAreas.test.js`, `scanRunner.test.js` and `scanWorker.test.js` cover those rules.
+
+Router and window-search speed (2026-11-28, routes unchanged). The router reads the wind and
+current once per node expansion, keeps each node's coordinates in typed arrays, uses a binary
+heap in two parallel arrays with the same sift steps, and keeps each graph edge's land check
+with the mask, so a comparison's departures check each edge once (a mask is therefore read-only
+once routed on: one test now routes an opened wall on a new mask). The window search reads a
+fine window row by row in runs of sea cells (`seaRunsInRow`), keeps a window's sea blocks for
+both of `seaWayInWindow`'s questions, takes the answer from an end's bounded fill when that fill
+meets the other end, and fills without a per-cell array. `routingReuse.test.ts` routes departures
+on one mask against each on a mask of its own (two graphs on one mask), and compares the row
+runs, the fills and the way by sea with the same cells read one by one. Old (3bd5053) against
+new on the planner's steps, three departures per passage on one window mask with a turning
+wind and, on every other passage, a current: every window field, route and error identical on
+the random outline sets, the near-180° set and the harbour sets on both masks; the counts and
+timings are in the [speed record](maintenance/2026-11-28-fine-coastline-speed.md).
 
 Moved ends, the fine cap and the way round beyond the search area (2026-11-28,
 owner-approved rule and wording). `snapEndsToSea` returns how far each end moved from the

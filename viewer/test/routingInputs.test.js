@@ -33,6 +33,7 @@ vi.mock('../src/lib/landMask.js', () => ({
 }));
 
 import { loadRoutingInputs, routedOutcome, routingCurrentSummary, routingNotes } from '../src/lib/routingInputs.js';
+import { clearRoutingAreasForTests } from '../src/lib/routingAreas.js';
 
 const departureIso = '2026-07-20T00:00:00Z';
 const now = () => Date.parse('2026-07-19T00:00:00Z');
@@ -45,6 +46,8 @@ const store = { getWindGrid: mocks.getWindGrid, getCurrentGrid: mocks.getCurrent
 describe('live routing inputs', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // Each test marks the same ends on its own coastline: none may reuse another's area.
+    clearRoutingAreasForTests();
     global.fetch = vi.fn(async () => new Response(JSON.stringify(entry)));
     mocks.polarFromRelease.mockReturnValue(polar);
     mocks.landMaskForBbox.mockResolvedValue(landMask);
