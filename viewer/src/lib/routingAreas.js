@@ -93,11 +93,13 @@ const sameShape = (a, b) => Object.keys(a).every((key) => a[key] === b[key]);
 let areaWorker = null;
 
 /**
- * Lend the area search a Worker: `usable()` says whether one can run now, and `run(start, finish)`
- * resolves with an areaSummary, or with null when the Worker could not answer (it would not start,
- * crashed or was stopped: the page then searches itself), and rejects with the search's own error.
+ * Lend the area search a Worker: `usable()` says whether one can run now, and `run(start, finish,
+ * { needed })` resolves with an areaSummary, or with null when the Worker could not answer (it would
+ * not start, crashed or was stopped: the page then searches itself), and rejects with the search's
+ * own error. An ask not `needed` (a quote's) may instead be dropped for a newer one before it
+ * starts: it rejects with an error whose code is 'area-superseded'.
  * The page registers the scan Worker (scanRunner.js); inside that Worker nothing is registered.
- * @param {{ usable: () => boolean, run: (start: object, finish: object) => Promise<object | null> } | null} worker
+ * @param {{ usable: () => boolean, run: (start: object, finish: object, options?: { needed?: boolean }) => Promise<object | null> } | null} worker
  */
 export function registerAreaWorker(worker) {
   areaWorker = worker;
@@ -113,11 +115,13 @@ const keyOf = (start, finish) => JSON.stringify([FINE_LAND_ENABLED, start.lat, s
  * The area for these ends, searched once and kept (the last AREAS_KEPT pairs): in the Worker when
  * the fine routing index is on and one is lent, else on this thread. One searched in the Worker has
  * no `landMask` (areaWithMask adds it). An area that failed, or read the outline in place of the
- * fine index, is not kept: the next ask searches again.
+ * fine index, is not kept: the next ask searches again. A quote's ask waiting in the Worker can be
+ * dropped for a newer one (code 'area-superseded'); one that is `needed` (Compute's) never is.
  * @param {{ lat: number, lon: number }} start
  * @param {{ lat: number, lon: number }} finish
+ * @param {{ needed?: boolean }} [options]
  */
-export function routingAreaFor(start, finish) {
+export function routingAreaFor(start, finish, { needed = false } = {}) {
   const key = keyOf(start, finish);
   const kept = areas.get(key);
   if (kept) {
@@ -128,7 +132,7 @@ export function routingAreaFor(start, finish) {
   const ends = { start: { lat: start.lat, lon: start.lon }, finish: { lat: finish.lat, lon: finish.lon } };
   const worker = FINE_LAND_ENABLED && areaWorker?.usable() ? areaWorker : null;
   const area = worker
-    ? worker.run(ends.start, ends.finish).then((summary) => summary ?? routingArea(ends.start, ends.finish))
+    ? worker.run(ends.start, ends.finish, { needed }).then((summary) => summary ?? routingArea(ends.start, ends.finish))
     : routingArea(ends.start, ends.finish);
   areas.set(key, area);
   if (areas.size > AREAS_KEPT) areas.delete(areas.keys().next().value);
@@ -143,12 +147,16 @@ export function routingAreaFor(start, finish) {
  * The area for these ends with the land mask the route is searched on: the kept area
  * (routingAreaFor), its mask read again on this thread when the Worker searched it. A mask that
  * does not come out as the Worker's (this thread could not read the same coastline data just then)
- * is not used: the area is then searched again here, as when there is no Worker.
+ * is not used: the area is then searched again here, as when there is no Worker. When the kept ask
+ * for these ends was a quote's, dropped in the Worker for newer ends, it is asked for again, as needed.
  * @param {{ lat: number, lon: number }} start
  * @param {{ lat: number, lon: number }} finish
  */
 export async function areaWithMask(start, finish) {
-  const area = await routingAreaFor(start, finish);
+  const area = await routingAreaFor(start, finish).catch((error) => {
+    if (error?.code !== 'area-superseded') throw error;
+    return routingAreaFor(start, finish, { needed: true });
+  });
   if (area.landMask || !area.start || !area.finish || !area.mask) return area;
   const landMask = await coastline(area.maskBbox);
   if (sameShape(area.mask, maskShape(landMask)) && !usedOutlineInstead(landMask)) {

@@ -264,7 +264,8 @@ const ALTERNATIVE_END_WINDOW_MS = 6 * 3600_000;
 /**
  * The land checks of a graph's edges on one mask (0 not worked out yet, 1 clear, 2 blocked), by
  * the graph's layers: kept with the mask, so the departures of a comparison, which route on one
- * mask over one graph, check each edge once. A few graphs are kept per mask.
+ * mask over one graph, check each edge once. A few graphs are kept per mask. Kept by the mask
+ * object: a mask is never changed once read (RoutingLandMask).
  */
 const edgeLandByMask = new WeakMap<RoutingLandMask, Map<string, Uint8Array>>();
 const EDGE_LAND_GRAPHS_KEPT = 4;

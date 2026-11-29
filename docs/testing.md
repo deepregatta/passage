@@ -358,12 +358,15 @@ tiles `loadRoutingInputs` then fetches. Before the quote shows, it reads the coa
 outline (about 100 kB, fetched once and then held for Compute) and runs the window search
 (3 ms median, 37 ms at most on the outline). Since 2026-11-28 the area is worked out once per
 pair of ends and kept (`routingAreas.js`, the last four pairs, by their exact coordinates and the
-fine switch): Compute and a computed comparison route on the quote's own area, never on one
-worked out for other ends, and an area that failed, or read the outline in place of the fine
-index, is searched again next time. With the fine index on, the search runs in the scan Worker,
-one at a time (an ask replaced while it waits never starts), and the page rebuilds only the
-window's land mask; it searches itself, as before, when no Worker can answer (none starts, it
-crashed, or Stop ended it) or when the mask it reads does not come out as the Worker's.
+fine switch): Compute routes on the quote's own area, never on one worked out for other ends,
+and an area that failed, or read the outline in place of the fine index, is searched again next
+time. With the fine index off, a computed comparison runs in the scan Worker, which keeps areas
+of its own, and searches its area again there. With it on, the search runs in the scan Worker,
+one at a time, so the comparison there routes on the quote's area too; a quote's ask replaced
+while it waits never starts, Compute's ask is never dropped (corrected 2026-11-29), and the page
+rebuilds only the window's land mask. The page searches itself, as before, when no Worker can
+answer (none starts or says it is ready within 15 s, it crashed, or Stop ended it) or when the
+mask it reads does not come out as the Worker's.
 `routingAreas.test.js`, `scanRunner.test.js` and `scanWorker.test.js` cover those rules.
 
 Router and window-search speed (2026-11-28, routes unchanged). The router reads the wind and

@@ -14,9 +14,10 @@ _28 November 2026. A measurement record, not current product guidance. The fine 
 
 ## What changed
 
-- **The window search (`routingAreas.js`)** is worked out once per pair of ends and kept (the last four pairs, by their exact coordinates and the switch). The download quote, Compute and a computed comparison of those ends share it.
+- **The window search (`routingAreas.js`)** is worked out once per pair of ends and kept (the last four pairs, by their exact coordinates and the switch). The download quote and Compute of those ends share it.
   - With the switch on, it runs in the scan Worker, one at a time; an ask replaced while it waits never starts. The page rebuilds only the window's land mask and checks that it reads as the Worker's. It searches itself, as before, when no Worker can answer or the mask differs.
-  - The comparison in the Worker routes on the very area the estimate found.
+  - With the switch on, the comparison in the Worker routes on the very area the estimate found. With it off, the comparison runs in the Worker with areas of its own and searches its area again there (a few milliseconds on the outline). *Corrected 2026-11-29: this record first said the comparison shared the area in both cases.*
+  - *Fixed 2026-11-29:* a quote's ask for other ends could replace the waiting ask Compute was relying on, so Compute could fail with an internal sentence. Compute now asks again, and its ask is never dropped.
 - **The window search itself (engine `landmask.ts`, `fineLandMask.ts`)**, every answer the same:
   - a fine window is read row by row in runs of sea cells, eight cells a byte where a whole byte is land or sea;
   - a window's sea blocks are worked out once for both of `seaWayInWindow`'s questions;

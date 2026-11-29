@@ -266,34 +266,45 @@ export class AreaSupersededError extends Error {
   }
 }
 
-// One area search at a time in the Worker; of the asks waiting behind it, only the newest is kept:
-// a search cannot be stopped once begun (it runs to its end, and is kept for its ends), but one
-// for ends replaced while it waited never starts.
+// One area search at a time in the Worker; a search cannot be stopped once begun (it runs to its
+// end, and is kept for its ends). Of the quotes' asks waiting behind it only the newest is kept: one
+// for ends replaced while it waited never starts. An ask Compute needs is never dropped, and runs
+// first: Compute cannot do without the area of the ends it was pressed for.
 let areaRunning = false;
 let areaWaiting = null;
+const areaNeeded = [];
 
 /**
  * Search the area between two ends (routingAreas.js routingArea) in the scan Worker. Resolves with
  * its areaSummary, or with null when no Worker can answer (none can start, it crashed or was ended):
  * the caller then searches on the page. Rejects with the search's own error (as rebuilt from the
- * Worker), or with AreaSupersededError when a newer ask replaced this one before it started.
+ * Worker), or, for an ask not `needed`, with AreaSupersededError when a newer one replaced it
+ * before it started.
  * @param {{ lat: number, lon: number }} start
  * @param {{ lat: number, lon: number }} finish
- * @param {{ createWorker?: () => Worker }} [options]
+ * @param {{ createWorker?: () => Worker, needed?: boolean }} [options]
  * @returns {Promise<object | null>}
  */
-export function runAreaJob(start, finish, { createWorker } = {}) {
+export function runAreaJob(start, finish, { createWorker, needed = false } = {}) {
   return new Promise((resolve, reject) => {
-    areaWaiting?.reject(new AreaSupersededError());
-    areaWaiting = { start, finish, createWorker, resolve, reject };
+    const job = { start, finish, createWorker, resolve, reject };
+    if (needed) {
+      areaNeeded.push(job);
+    } else {
+      areaWaiting?.reject(new AreaSupersededError());
+      areaWaiting = job;
+    }
     void nextAreaJob();
   });
 }
 
 async function nextAreaJob() {
-  if (areaRunning || !areaWaiting) return;
-  const job = areaWaiting;
-  areaWaiting = null;
+  if (areaRunning || (!areaNeeded.length && !areaWaiting)) return;
+  let job = areaNeeded.shift();
+  if (!job) {
+    job = areaWaiting;
+    areaWaiting = null;
+  }
   areaRunning = true;
   try {
     job.resolve(await areaInWorker(job));
@@ -320,10 +331,11 @@ async function areaInWorker({ start, finish, createWorker }) {
 /** Whether the area search can be lent a Worker now (the page's own fallback rules for the scan). */
 export const areaWorkerUsable = () => !unavailable && globalThis.__deepweatherScanInPage !== true && typeof Worker === 'function';
 
-registerAreaWorker({ usable: areaWorkerUsable, run: (start, finish) => runAreaJob(start, finish) });
+registerAreaWorker({ usable: areaWorkerUsable, run: (start, finish, options) => runAreaJob(start, finish, options) });
 
 /** Forget a waiting area ask and the running one's turn (tests). */
 export function resetAreaJobsForTests() {
   areaWaiting = null;
+  areaNeeded.length = 0;
   areaRunning = false;
 }

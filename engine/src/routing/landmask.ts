@@ -49,7 +49,8 @@ export interface LandCellMask {
 /**
  * Any land mask the router and its helpers read. A mask is read-only once read: the router and
  * seaJoinsPoints keep what they worked out with the mask object (edge checks, sea fills), so a
- * changed coastline is a new mask.
+ * changed coastline is a new mask. Nothing enforces this (a typed `land` array cannot be frozen):
+ * build a changed copy, as `{ ...mask, land: [...mask.land] }`, never change a mask in place.
  */
 export type RoutingLandMask = LandMask | LandCellMask;
 

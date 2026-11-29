@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { forecastRunGone, ForecastRunGoneError } from '@deepweather/engine';
 import { runRefineAction, runScanAction } from '../src/lib/scanAction.js';
 import {
-  AreaSupersededError, refinableSnapshot, refineHeld, releaseRefinable, resetAreaJobsForTests, resetScanWorker, runAreaJob, runRefineJob, runScanJob,
+  AreaSupersededError, areaWorkerUsable, refinableSnapshot, refineHeld, releaseRefinable, resetAreaJobsForTests, resetScanWorker, runAreaJob, runRefineJob, runScanJob,
   SCAN_FAILED, ScanCancelledError, subscribeRefinable,
 } from '../src/lib/scanRunner.js';
 import { RefineUnavailableError, serializeError } from '../src/lib/scanMessages.js';
@@ -307,6 +307,49 @@ describe('runAreaJob: the area search in the scan Worker', () => {
     worker.emit('message', { data: { type: 'done', id: firstId, out: { stale: true } } });
     worker.reply({ type: 'done', out: { ...SUMMARY, start: { lat: 3, lon: 3 } } });
     await expect(newest).resolves.toMatchObject({ start: { lat: 3, lon: 3 } });
+  });
+
+  it('never drops an ask Compute needs, and runs it before a quote\'s', async () => {
+    const running = runAreaJob(START, FINISH, { createWorker: fake });
+    const [worker] = FakeWorker.instances;
+    await posted(worker);
+    const needed = runAreaJob({ lat: 1, lon: 1 }, { lat: 2, lon: 2 }, { createWorker: fake, needed: true });
+    const quoted = runAreaJob({ lat: 3, lon: 3 }, { lat: 4, lon: 4 }, { createWorker: fake });
+    const newest = runAreaJob({ lat: 5, lon: 5 }, { lat: 6, lon: 6 }, { createWorker: fake });
+    await expect(quoted).rejects.toBeInstanceOf(AreaSupersededError);
+    worker.reply({ type: 'done', out: SUMMARY });
+    await expect(running).resolves.toEqual(SUMMARY);
+    await vi.waitFor(() => expect(areaPosts(worker)).toHaveLength(2));
+    worker.reply({ type: 'done', out: { ...SUMMARY, start: { lat: 1, lon: 1 } } });
+    await expect(needed).resolves.toMatchObject({ start: { lat: 1, lon: 1 } });
+    await vi.waitFor(() => expect(areaPosts(worker)).toHaveLength(3));
+    worker.reply({ type: 'done', out: { ...SUMMARY, start: { lat: 5, lon: 5 } } });
+    await expect(newest).resolves.toMatchObject({ start: { lat: 5, lon: 5 } });
+    expect(areaPosts(worker).map(({ start }) => start.lat)).toEqual([50, 1, 5]);
+  });
+
+  it('is answered after a comparison running in the same Worker, which it leaves alone', async () => {
+    const scan = runScanJob(REQUEST, { store: store(), createWorker: fake });
+    const [worker] = FakeWorker.instances;
+    await posted(worker);
+    const scanId = worker.posted[0].id;
+    const area = runAreaJob(START, FINISH, { createWorker: fake });
+    await vi.waitFor(() => expect(areaPosts(worker)).toHaveLength(1));
+    expect(FakeWorker.instances).toHaveLength(1);
+    worker.emit('message', { data: { type: 'done', id: scanId, out: OUT } });
+    await expect(scan).resolves.toMatchObject({ scan: OUT.scan });
+    worker.reply({ type: 'done', out: SUMMARY });
+    await expect(area).resolves.toEqual(SUMMARY);
+    expect(worker.terminated).toBe(false);
+  });
+
+  it('resolves with null when the Worker never says it is ready, and lends none for the rest of the visit', async () => {
+    vi.useFakeTimers();
+    const job = runAreaJob(START, FINISH, { createWorker: () => new FakeWorker({ ready: false }) });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await expect(job).resolves.toBeNull();
+    expect(FakeWorker.instances[0].terminated).toBe(true);
+    expect(areaWorkerUsable()).toBe(false);
   });
 
   it('gives way when a comparison is stopped: the Worker ends and the page searches itself', async () => {

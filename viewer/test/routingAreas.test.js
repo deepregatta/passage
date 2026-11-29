@@ -14,6 +14,9 @@ vi.mock('../src/lib/fineLandSwitch.js', () => ({
   FINE_LAND_INDEX: '/data/land/test-index',
 }));
 vi.mock('../src/lib/landMask.js', () => ({ landMaskForBbox: mocks.landMaskForBbox }));
+// The scan Worker's queue (scanRunner.js) is real below; nothing of the comparison runs.
+vi.mock('../src/lib/forecastStore.js', () => ({ forecastStore: () => null }));
+vi.mock('../src/lib/scanAction.js', () => ({ runScanAction: vi.fn(), runRefineAction: vi.fn() }));
 vi.mock('@deepweather/engine', async (original) => ({
   ...await original(),
   routeBbox: (start, finish) => ({ minLat: start.lat, maxLat: finish.lat, minLon: start.lon, maxLon: finish.lon }),
@@ -24,6 +27,9 @@ vi.mock('@deepweather/engine', async (original) => ({
 
 import { areaSummary, areaWithMask, clearRoutingAreasForTests, registerAreaWorker, routingAreaFor } from '../src/lib/routingAreas.js';
 import { markOutlineInstead } from '../src/lib/outlineInstead.js';
+import { friendlyError } from '../src/pages/planner/plannerFeedback.js';
+import { serializeError } from '../src/lib/scanMessages.js';
+import { resetAreaJobsForTests, resetScanWorker, runAreaJob } from '../src/lib/scanRunner.js';
 
 const A = [{ lat: 50, lon: -2 }, { lat: 51, lon: -1 }];
 const B = [{ lat: 48, lon: -5 }, { lat: 49, lon: -4 }];
@@ -127,12 +133,89 @@ describe('one area for the quote and Compute', () => {
     expect(worker.run).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps the last four pairs of ends: a fifth pair makes the oldest be searched again', async () => {
+    const pairs = [0, 1, 2, 3, 4].map((k) => [{ lat: 40 + k, lon: -2 }, { lat: 41 + k, lon: -1 }]);
+    for (const pair of pairs) await routingAreaFor(...pair);
+    expect(worker.run).toHaveBeenCalledTimes(5);
+    for (const pair of pairs.slice(1)) await routingAreaFor(...pair);
+    expect(worker.run).toHaveBeenCalledTimes(5);
+    await routingAreaFor(...pairs[0]);
+    expect(worker.run).toHaveBeenCalledTimes(6);
+  });
+
   it('keeps the area apart for each setting of the fine switch', async () => {
     await routingAreaFor(...A);
     mocks.switches.fine = false;
     await routingAreaFor(...A);
     expect(worker.run).toHaveBeenCalledTimes(1);
     expect(mocks.routingWindow).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** A scan Worker double that answers each area ask, when told to, as workerSearch would. */
+class FakeWorker {
+  constructor() {
+    this.listeners = {};
+    this.posted = [];
+    this.answered = 0;
+    queueMicrotask(() => this.emit('message', { data: { type: 'ready' } }));
+  }
+  addEventListener(type, fn) { (this.listeners[type] ??= new Set()).add(fn); }
+  removeEventListener(type, fn) { this.listeners[type]?.delete(fn); }
+  emit(type, event) { for (const fn of [...(this.listeners[type] ?? [])]) fn(event); }
+  postMessage(message) { this.posted.push(structuredClone(message)); }
+  terminate() {}
+  /** Answer the next ask the Worker was sent, once it has been sent: as the search would, or with `error`. */
+  async answerNext(error = null) {
+    await vi.waitFor(() => expect(this.posted.length).toBeGreaterThan(this.answered));
+    const { id, start, finish } = this.posted[this.answered++];
+    const data = error ? { id, type: 'error', error: serializeError(error) } : { id, type: 'done', out: await workerSearch(start, finish) };
+    this.emit('message', { data: structuredClone(data) });
+  }
+}
+
+describe('asks queued in the scan Worker', () => {
+  // One search runs at a time there, and a quote's waiting ask for ends replaced since is dropped.
+  const C = [{ lat: 46, lon: -3 }, { lat: 47, lon: -2 }];
+  let fake;
+  beforeEach(() => {
+    resetScanWorker();
+    resetAreaJobsForTests();
+    fake = null;
+    const createWorker = () => (fake = new FakeWorker());
+    registerAreaWorker({ usable: () => true, run: (start, finish, options) => runAreaJob(start, finish, { ...options, createWorker }) });
+  });
+
+  it('Compute gets the area of its ends though a quote for other ends replaced the ask it waited on', async () => {
+    const quoteC = routingAreaFor(...C); // searching
+    const quoteA = routingAreaFor(...A); // waiting behind it
+    const computedA = areaWithMask(...A); // on the quote's ask for A
+    const quoteB = routingAreaFor(...B); // the ends moved: B's ask replaces A's
+    await fake.answerNext();
+    expect((await quoteC).start).toEqual(C[0]);
+    // The quote for A falls back to the route box (downloadQuote.js); Compute's search still runs.
+    await expect(quoteA).rejects.toMatchObject({ code: 'area-superseded' });
+    await fake.answerNext();
+    await fake.answerNext();
+    const computed = await computedA;
+    expect(computed.start).toEqual(A[0]);
+    expect(computed.bbox).toEqual(grown({ minLat: 50, maxLat: 51, minLon: -2, maxLon: -1 }));
+    expect((await quoteB).start).toEqual(B[0]);
+    expect(fake.posted.map(({ start }) => start)).toEqual([C[0], A[0], B[0]]);
+  });
+
+  it('gives Compute the 5 nm cap failure with its code, so the alert offers Draw my route', async () => {
+    const computed = areaWithMask(...A);
+    const cap = Object.assign(new Error('No open water within 5 nm of the start on the detailed coastline. Mark a start at sea, or use Draw my route.'),
+      { name: 'EndTooFarFromWaterError', code: 'end-too-far' });
+    await fake.answerNext(cap);
+    const error = await computed.catch((e) => e);
+    expect(error).toMatchObject({ message: cap.message, code: 'end-too-far' });
+    expect(friendlyError(error.message, null, error.code)).toMatchObject({ message: cap.message, drawOnly: true });
+    // Not kept: the next ask searches again.
+    const again = routingAreaFor(...A);
+    await fake.answerNext();
+    expect((await again).start).toEqual(A[0]);
   });
 });
 
